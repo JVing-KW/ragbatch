@@ -1,0 +1,45 @@
+plugins {
+    id 'java'
+    id 'org.springframework.boot' version '4.2.0'
+    id 'io.spring.dependency-management' version '1.1.7'
+}
+
+group = 'com.example'
+version = '0.0.1-SNAPSHOT'
+description = 'RagTest 문서 배치 서버: 대기열의 큰 문서를 정해진 시간에 임베딩해 pgvector 에 저장'
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(21)
+    }
+}
+
+repositories {
+    mavenCentral()
+}
+
+ext {
+    set('springAiVersion', '2.1.0')
+}
+
+dependencies {
+    // Spring Batch (실행 이력은 RDS 의 BATCH_* 테이블)
+    implementation 'org.springframework.boot:spring-boot-starter-batch-jdbc'
+    // Ollama 임베딩(bge-m3) + pgvector 저장. 웹 서버는 띄우지 않는다
+    implementation 'org.springframework.boot:spring-boot-starter-restclient'
+    implementation 'org.springframework.ai:spring-ai-starter-model-ollama'
+    implementation 'org.springframework.ai:spring-ai-starter-vector-store-pgvector'
+    runtimeOnly 'org.postgresql:postgresql'
+    testImplementation 'org.springframework.boot:spring-boot-starter-test'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+dependencyManagement {
+    imports {
+        mavenBom "org.springframework.ai:spring-ai-bom:${springAiVersion}"
+    }
+}
+
+tasks.named('test') {
+    useJUnitPlatform()
+}
