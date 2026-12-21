@@ -3,8 +3,14 @@ package com.example.ragbatch;
 import java.sql.Timestamp;
 import java.text.Normalizer;
 import java.time.Instant;
+import java.util.Arrays;
+import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+
+import org.springframework.ai.document.Document;
 
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -67,11 +73,11 @@ public class IngestStore {
     // ---------------------------------------------------------------- 원본
 
     public Optional<Raw> raw(String docKey, int version) {
-        return jdbc.query("select content, content_hash, loaded_at from document_raw where doc_key = ? and version = ?",
+        return jdbc.query("select content, content_hash, loaded_at, doc_type from document_raw where doc_key = ? and version = ?",
                 (rs, i) -> {
                     Timestamp loadedAt = rs.getTimestamp("loaded_at");
                     return new Raw(rs.getString("content"), rs.getString("content_hash"),
-                            loadedAt == null ? Instant.now() : loadedAt.toInstant());
+                            loadedAt == null ? Instant.now() : loadedAt.toInstant(), rs.getString("doc_type"));
                 }, docKey, version).stream().findFirst();
     }
 
@@ -90,6 +96,43 @@ public class IngestStore {
                 String.valueOf(version));
     }
 
+    // ---------------------------------------------------------------- 법령 (조문·항 단위로 고치기, RagTest DocumentQueryService 와 같은 SQL)
+
+    /** 이 문서의 청크 id → chunk_hash (조문·항 단위 청크가 아니면 hash 는 null) */
+    public Map<String, String> chunkHashes(String docKey) {
+        Map<String, String> hashes = new HashMap<>();
+        jdbc.query("select id::text as id, metadata->>'chunk_hash' as hash from %s where metadata->>'source' in (?, ?)"
+                        .formatted(vectorTable),
+                rs -> {
+                    hashes.put(rs.getString("id"), rs.getString("hash"));
+                }, Normalizer.normalize(docKey, Normalizer.Form.NFC), Normalizer.normalize(docKey, Normalizer.Form.NFD));
+        return hashes;
+    }
+
+    /** 내용(임베딩)은 그대로 두고 메타데이터만 바꾼다. 이미 같으면 건드리지 않는다 */
+    public int updateMetadata(List<Document> chunks) {
+        if (chunks.isEmpty()) {
+            return 0;
+        }
+        int[] counts = jdbc.batchUpdate(
+                "update %s set metadata = ?::json where id = ?::uuid and metadata::jsonb is distinct from ?::jsonb"
+                        .formatted(vectorTable),
+                chunks.stream().map(d -> {
+                    String json = LawChunker.metadataJson(d.getMetadata());
+                    return new Object[]{json, d.getId(), json};
+                }).toList());
+        return Arrays.stream(counts).map(c -> Math.max(c, 0)).sum();
+    }
+
+    public int deleteByIds(Collection<String> ids) {
+        if (ids.isEmpty()) {
+            return 0;
+        }
+        int[] counts = jdbc.batchUpdate("delete from %s where id = ?::uuid".formatted(vectorTable),
+                ids.stream().map(id -> new Object[]{id}).toList());
+        return Arrays.stream(counts).map(c -> Math.max(c, 0)).sum();
+    }
+
     private static String truncate(String s) {
         return s == null || s.length() <= 2000 ? s : s.substring(0, 2000);
     }
@@ -97,6 +140,17 @@ public class IngestStore {
     public record Request(long id, String docKey, int version, int totalChunks) {
     }
 
-    public record Raw(String content, String contentHash, Instant loadedAt) {
+    /** @param docType null = 일반 문서, "law" = 법령(조문·항 단위) */
+    public record Raw(String content, String contentHash, Instant loadedAt, String docType) {
+
+        public boolean isLaw() {
+            return LawChunker.DOC_TYPE.equals(docType);
+        }
+
+        public List<Document> chunks(String docKey, int version) {
+            return isLaw()
+                    ? LawChunker.chunksOf(docKey, version, content, contentHash, loadedAt)
+                    : ChunkSplitter.chunksOf(docKey, version, content, contentHash, loadedAt);
+        }
     }
 }

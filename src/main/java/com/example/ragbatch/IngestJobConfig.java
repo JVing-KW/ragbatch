@@ -31,6 +31,11 @@ import org.springframework.transaction.PlatformTransactionManager;
  *
  * 중간에 실패해도 이전 버전 청크는 남아 있어 검색은 계속 된다. 같은 requestId 로 다시 시작하면
  * Spring Batch 가 실패한 지점(마지막 커밋 다음 묶음)부터 이어 간다.
+ * <p>
+ * <b>법령</b>(document_raw.doc_type = law)은 조문·항 단위로 자르고, 벡터 DB 에 있는 청크와 해시를 비교해
+ * <b>바뀌었거나 새로 생긴 조·항만</b> 임베딩한다. id 에 버전이 없으므로 같은 조·항은 그 행이 수정(upsert)된다.
+ * 정리 단계에서는 그대로인 조·항의 메타데이터(버전)만 고치고 새 원본에 없는 조문을 지운다.
+ * 다시 시작하면 비교를 새로 하므로 이미 고친 조·항은 저절로 건너뛴다 (읽은 개수는 저장하지 않는다).
  */
 @Configuration
 public class IngestJobConfig {
@@ -65,6 +70,18 @@ public class IngestJobConfig {
                     var params = context.getStepContext().getJobParameters();
                     String docKey = (String) params.get("docKey");
                     int version = ((Number) params.get("version")).intValue();
+                    IngestStore.Raw raw = store.raw(docKey, version)
+                            .orElseThrow(() -> new IllegalStateException("원본이 없습니다: " + docKey + " v" + version));
+                    if (raw.isLaw()) {
+                        LawChunker.Diff diff = LawChunker.diff(raw.chunks(docKey, version), store.chunkHashes(docKey));
+                        if (!diff.toEmbed().isEmpty()) {
+                            throw new IllegalStateException("임베딩하지 못한 조·항이 " + diff.toEmbed().size() + "개 남아 있습니다");
+                        }
+                        int touched = store.updateMetadata(diff.unchanged());
+                        int deleted = store.deleteByIds(diff.removed());
+                        log.info("{} v{}: 법령 정리 - 메타데이터만 수정 {}개, 없어진 조·항 {}개 삭제", docKey, version, touched, deleted);
+                        return RepeatStatus.FINISHED;
+                    }
                     int deleted = store.deleteOtherVersions(docKey, version);
                     log.info("{} v{}: 이전 버전 청크 {}개 삭제", docKey, version, deleted);
                     return RepeatStatus.FINISHED;
@@ -108,7 +125,12 @@ public class IngestJobConfig {
         protected void doOpen() {
             IngestStore.Raw raw = store.raw(docKey, version)
                     .orElseThrow(() -> new IllegalStateException("원본이 없습니다: " + docKey + " v" + version));
-            chunks = ChunkSplitter.chunksOf(docKey, version, raw.content(), raw.contentHash(), raw.loadedAt());
+            chunks = raw.chunks(docKey, version);
+            if (raw.isLaw()) {
+                // 바뀐 조·항만. 재시작하면 다시 비교하므로 이미 고친 것은 빠진다 → 읽은 개수로 건너뛰면 안 된다
+                chunks = LawChunker.diff(chunks, store.chunkHashes(docKey)).toEmbed();
+                setSaveState(false);
+            }
             setMaxItemCount(chunks.size());
         }
 
