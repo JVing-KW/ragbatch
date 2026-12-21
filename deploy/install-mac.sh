@@ -18,6 +18,11 @@ UID_NUM="$(id -u)"
 unload() {
   for name in com.ragtest.ragbatch com.ragtest.ollama; do
     launchctl bootout "gui/$UID_NUM/$name" 2>/dev/null || true
+    # bootout 은 바로 돌아오지만 서비스가 내려가는 데 시간이 걸린다. 다 내려가기 전에 bootstrap 하면 "5: Input/output error"
+    for _ in $(seq 1 30); do
+      launchctl print "gui/$UID_NUM/$name" >/dev/null 2>&1 || break
+      sleep 1
+    done
   done
 }
 
